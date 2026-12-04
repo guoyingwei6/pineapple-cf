@@ -100,7 +100,9 @@ export default {
       }
 
       const authErr =
-        path === "/api/quick" ? await requireQuickToken(request, env) : await requireBasicAuth(request, env);
+        path === "/api/quick"
+          ? await requireQuickToken(request, env)
+          : await requireBasicAuth(request, env, !path.startsWith("/api/"));
       if (authErr) return authErr;
 
       const stub = env.VAULT.getByName(env.AUTH_USER || "default");

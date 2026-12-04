@@ -23,35 +23,34 @@ function decodeBase64Utf8(b64: string): string | null {
 }
 
 /** Validates HTTP Basic authentication for CalDAV, WebDAV, and Notes REST APIs. */
-export async function requireBasicAuth(request: Request, env: Env): Promise<Response | null> {
+export async function requireBasicAuth(request: Request, env: Env, challenge = true): Promise<Response | null> {
   if (!env.AUTH_USER || !env.AUTH_PASS) {
     console.error(JSON.stringify({ message: "AUTH_USER or AUTH_PASS secret is missing" }));
     return Response.json({ error: "Server authentication is not configured" }, { status: 500 });
   }
 
+  const unauthorized = () =>
+    challenge
+      ? new Response("Unauthorized", {
+          status: 401,
+          headers: { "WWW-Authenticate": 'Basic realm="Pineapple CF", charset="UTF-8"' },
+        })
+      : Response.json({ error: "Unauthorized" }, { status: 401 });
+
   const header = request.headers.get("Authorization") ?? "";
   const spaceIdx = header.indexOf(" ");
   if (spaceIdx === -1 || header.slice(0, spaceIdx).toLowerCase() !== "basic") {
-    return new Response("Unauthorized", {
-      status: 401,
-      headers: { "WWW-Authenticate": 'Basic realm="Pineapple CF", charset="UTF-8"' },
-    });
+    return unauthorized();
   }
 
   const decoded = decodeBase64Utf8(header.slice(spaceIdx + 1).trim());
   if (!decoded) {
-    return new Response("Unauthorized", {
-      status: 401,
-      headers: { "WWW-Authenticate": 'Basic realm="Pineapple CF", charset="UTF-8"' },
-    });
+    return unauthorized();
   }
 
   const sep = decoded.indexOf(":");
   if (sep === -1) {
-    return new Response("Unauthorized", {
-      status: 401,
-      headers: { "WWW-Authenticate": 'Basic realm="Pineapple CF", charset="UTF-8"' },
-    });
+    return unauthorized();
   }
 
   const user = decoded.slice(0, sep);
@@ -62,10 +61,7 @@ export async function requireBasicAuth(request: Request, env: Env): Promise<Resp
   ]);
 
   if (!userOk || !passOk) {
-    return new Response("Unauthorized", {
-      status: 401,
-      headers: { "WWW-Authenticate": 'Basic realm="Pineapple CF", charset="UTF-8"' },
-    });
+    return unauthorized();
   }
   return null;
 }
