@@ -1,13 +1,16 @@
 # Pineapple CF
 
-面向 **Cloudflare Workers + Durable Objects SQLite（免费无服务器）** 的轻量个人同步服务，受 [pineapple-cloud](https://github.com/jaganganesh/pineapple-cloud) 启发但独立从零重写，用单 Worker + Durable Object 内置 SQLite 实现（不占用 D1 数据库名额）：
+面向 **Cloudflare Workers + Durable Objects SQLite + Cloudflare R2（免费无服务器）** 的轻量个人同步服务，受 [pineapple-cloud](https://github.com/jaganganesh/pineapple-cloud) 启发但独立从零重写，用单 Worker + Durable Object 内置 SQLite（不占用 D1 数据库名额）+ 独立 R2 桶实现：
 
-- **Apple 日历（CalDAV `VEVENT`）**：原生 macOS / iOS「日历」接入、增删改查、集合属性修改与 `sync-token` 增量同步（支持 RFC 5689 Extended `MKCOL` 与网页端管理新增集合）。
-- **Apple 提醒事项（CalDAV `VTODO`）**：原生 macOS / iOS「提醒事项」清单与待办同步。
-- **备忘录（共享 SQLite 存储）**：
-  - 标准 **WebDAV** 目录（`/notes/<folder>/<filename>.md`），支持 Obsidian、Joplin、macOS 访达直接挂载；
-  - 自带 **PWA 网页端**（`/`），支持手机「添加到主屏幕」、文件夹分类、置顶、搜索、交互式 `- [ ]` 勾选清单、冲突保护、废纸篓与历史版本回溯（每条保留最近 20 个版本）、JSON 导出；
+- **Apple 日历（`/dav/` CalDAV `VEVENT`）**：原生 macOS / iOS「日历」接入、增删改查、集合属性修改与 `getctag` / `sync-token` 增量同步（支持 RFC 5689 Extended `MKCOL` 与网页端管理新增集合）。
+- **Apple 提醒事项（`/dav/` CalDAV `VTODO`）**：原生 macOS / iOS「提醒事项」清单与待办同步。
+- **备忘录（Durable Objects SQLite 共享存储）**：
+  - 仿 Apple Notes 风格 **PWA 网页端**（`/`），支持深浅色自适应、手机「添加到主屏幕」、文件夹分类、置顶、搜索、交互式 `- [ ]` 勾选清单、冲突保护、废纸篓与历史版本回溯（每条保留最近 20 个版本）、JSON 导出；
+  - 轻量两级纯文本 **Markdown WebDAV**（`/notes/<folder>/<filename>.md`），支持 macOS 访达或普通 `.md`/`.txt` 目录客户端直接挂载；
   - **iOS 快捷指令速记 API**（`POST /api/quick`），支持 Bearer Token 鉴权写入任意文件夹。
+- **通用 WebDAV（`/webdav/`，独立 Cloudflare R2 桶 `pineapple-webdav`）**：
+  - 支持任意层级目录、保留原始文件名与点开头目录/文件（如 `info.json`、`.resource/`、`.sync/`）、二进制附件读写与完整常用方法（`OPTIONS`、`PROPFIND`、`MKCOL`、`GET`、`HEAD`、`PUT`、`DELETE`、`MOVE`、`COPY`）；
+  - 适用于 **Joplin** 等通用 WebDAV 客户端（与网页备忘录 / `/notes/` 的 SQLite 数据完全隔离）。
 
 > 边界说明：因 Cloudflare 免费无服务器不对外开放原始 IMAP（143/993）入站端口，本项目不包含通讯录（CardDAV）与邮箱（IMAP）服务；苹果系统自带「备忘录」App 仅支持 iCloud 或 IMAP，需改用自带的 PWA 网页端 / 快捷指令或 WebDAV 笔记客户端。
 
@@ -38,9 +41,10 @@ npm run dev
 
 如需更换成其他子域名（如 `sync.guoyingwei.top` 或 `dav.guoyingwei.top`），修改上述 `pattern` 后重新部署即可。
 
-### 2.2 设置线上 Secrets 并部署
+### 2.2 创建 R2 桶、设置线上 Secrets 并部署
 
 ```bash
+wrangler r2 bucket create pineapple-webdav
 wrangler secret put AUTH_USER
 wrangler secret put AUTH_PASS
 wrangler secret put QUICK_TOKEN
@@ -71,17 +75,25 @@ npm run deploy
 3. 登录后默认会出现两个集合：
    - **日历**（`VEVENT`，供「日历」App 使用）
    - **提醒事项**（`VTODO`，供「提醒事项」App 使用）
+4. 多端自动同步频率：可在「日历 → 设置 → 账户 → 刷新日历」选择 `每 1 分钟` 或 `每 5 分钟`（`Cmd + R` 可立即刷新）。
 
 ### iOS（日历 & 提醒事项）
 
 1. 打开「设置」→「App」→「日历」（或「提醒事项」）→「账户」→「添加账户」→「其他」→「**添加 CalDAV 账户**」。
 2. 服务器填 `https://sync.example.com/dav/`，填写 `<AUTH_USER>` 与 `<AUTH_PASS>`，开启 HTTPS。
+3. 多端自动同步频率：在「设置 → App → 日历 / 提醒事项 → 账户 → 获取新数据」中将该 CalDAV 账户设为「**获取**」，下方同步频率选 `每 15 分钟`（后台定时拉取最低间隔为 15 分钟；打开 App 下拉可立即刷新）。
 
-### WebDAV 笔记客户端（Obsidian / Joplin / macOS 访达）
+### Joplin 与通用 WebDAV 客户端（独立 R2 存储）
+
+- **WebDAV 地址**：`https://sync.example.com/webdav/`
+- **用户名 / 密码**：与 `<AUTH_USER>` / `<AUTH_PASS>` 相同
+- 支持任意嵌套目录、隐藏点文件与二进制附件，数据独立存放在 R2 桶 `pineapple-webdav`，不混入网页备忘录。
+
+### 轻量 Markdown WebDAV（与网页备忘录共享 SQLite）
 
 - **WebDAV 地址**：`https://sync.example.com/notes/`
 - **用户名 / 密码**：与 `<AUTH_USER>` / `<AUTH_PASS>` 相同
-- 默认已建好 `Inbox` 目录，所有笔记均以 `.md` 文件形式同步。
+- 默认已建好 `Inbox` 目录；仅支持两级路径（`<folder>/<filename>.md`）与纯文本 `.md`/`.txt`，不支持 Joplin。
 
 ### PWA 网页端（手机 / 桌面浏览器）
 
