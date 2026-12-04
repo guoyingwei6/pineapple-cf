@@ -4,6 +4,7 @@ import { handleCalDAV, handleCalendarsApi } from "./caldav";
 import { createSqliteDb, initVaultSchema, SqliteDb } from "./db";
 import { handleNotesApi, handleQuickNote } from "./notes-api";
 import { renderIconSvg, renderManifest, renderPwaHtml } from "./ui";
+import { handleR2WebDAV } from "./r2-webdav";
 import { handleWebDAV } from "./webdav";
 
 export class PineappleVault extends DurableObject<Env> {
@@ -85,6 +86,12 @@ export default {
           status: 200,
           headers: { "Content-Type": "text/html; charset=utf-8" },
         });
+      }
+
+      if (path === "/webdav" || path.startsWith("/webdav/")) {
+        const authErr = await requireBasicAuth(request, env, true);
+        if (authErr) return authErr;
+        return await handleR2WebDAV(request, env.WEBDAV_BUCKET, url);
       }
 
       const isVaultRoute =
