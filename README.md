@@ -16,6 +16,150 @@
 
 ---
 
+## 架构与数据流程图
+
+### 整体系统架构
+
+```mermaid
+flowchart TB
+  subgraph CLIENTS["多端接入层 · Clients"]
+    direction LR
+    C_APPLE["Apple 日历 & 提醒事项<br/>iPhone · iPad · Mac (CalDAV)"]
+    C_PWA["仿 Apple Notes PWA<br/>Safari / Chrome / 主屏幕"]
+    C_SHORT["iOS 快捷指令<br/>Shortcuts 速记"]
+    C_MD["纯文本 Markdown 客户端<br/>macOS 访达 / WebDAV"]
+    C_JOPLIN["Joplin 多端客户端<br/>macOS · iOS · Android"]
+  end
+
+  subgraph CICD["自动化交付 · GitHub → Cloudflare"]
+    direction LR
+    GH["GitHub main<br/>git push"] --> CFB["Workers Builds<br/>tsc --noEmit + wrangler deploy"]
+  end
+
+  subgraph EDGE["Cloudflare 边缘网关 · Worker pineapple-cf (src/index.ts)"]
+    DNS["HTTPS 自定义域名入口<br/>/.well-known/caldav → 301 /dav/"]
+    AUTH_PUB["公开静态资源<br/>GET / · /icon.svg · /manifest"]
+    AUTH_API["无弹窗 Basic 鉴权<br/>/api/* (401 不下发质询头)"]
+    AUTH_TOK["Token 鉴权<br/>POST /api/quick (Bearer / Header)"]
+    AUTH_DAV["标准 Basic 质询鉴权<br/>/dav/* · /notes/* · /webdav/*"]
+    DNS --> AUTH_PUB
+    DNS --> AUTH_API
+    DNS --> AUTH_TOK
+    DNS --> AUTH_DAV
+  end
+
+  subgraph ENGINES["双引擎业务与物理隔离存储层"]
+    direction LR
+    subgraph DO_BOX["Durable Objects SQLite · PineappleVault (env.VAULT)"]
+      ENG_CAL["CalDAV 引擎 · src/caldav.ts<br/>VEVENT / VTODO · getctag · sync-token"]
+      ENG_NOTE["Notes API & 轻量 WebDAV<br/>src/notes-api.ts · src/webdav.ts"]
+      DB_SQL[("SQLite 持久化表<br/>cal_* · notes · folders · revisions(20)")]
+      ENG_CAL --> DB_SQL
+      ENG_NOTE --> DB_SQL
+    end
+
+    subgraph R2_BOX["Cloudflare R2 · pineapple-webdav (env.WEBDAV_BUCKET)"]
+      ENG_R2["通用 R2 WebDAV · src/r2-webdav.ts<br/>边缘直连 · 流式读写 · 分页列举"]
+      DB_R2[("R2 隔离桶 (APAC)<br/>任意目录 · .resource/ · info.json · 二进制")]
+      ENG_R2 --> DB_R2
+    end
+  end
+
+  C_APPLE -->|CalDAV| DNS
+  C_PWA -->|HTML & REST| DNS
+  C_SHORT -->|JSON / Text| DNS
+  C_MD -->|Markdown WebDAV| DNS
+  C_JOPLIN -->|Generic WebDAV| DNS
+  CFB -.->|推送即部署| DNS
+
+  AUTH_API -->|Notes / Folders| ENG_NOTE
+  AUTH_API -.->|/api/calendars| ENG_CAL
+  AUTH_TOK -->|速记写入| ENG_NOTE
+  AUTH_DAV -->|/dav/*| ENG_CAL
+  AUTH_DAV -->|/notes/*| ENG_NOTE
+  AUTH_DAV -->|/webdav/* 直连 R2| ENG_R2
+
+  classDef client fill:#0f172a,stroke:#38bdf8,stroke-width:2px,color:#f8fafc
+  classDef gateway fill:#172554,stroke:#60a5fa,stroke-width:2px,color:#f8fafc
+  classDef auth fill:#1e1b4b,stroke:#a78bfa,stroke-width:2px,color:#f8fafc
+  classDef doEngine fill:#064e3b,stroke:#34d399,stroke-width:2px,color:#f8fafc
+  classDef r2Engine fill:#431407,stroke:#fb923c,stroke-width:2px,color:#f8fafc
+  classDef dbNode fill:#18181b,stroke:#facc15,stroke-width:2px,color:#fef08a
+  classDef cicd fill:#3b0764,stroke:#e879f9,stroke-width:2px,color:#f8fafc
+
+  class C_APPLE,C_PWA,C_SHORT,C_MD,C_JOPLIN client
+  class DNS gateway
+  class AUTH_PUB,AUTH_API,AUTH_TOK,AUTH_DAV auth
+  class ENG_CAL,ENG_NOTE doEngine
+  class ENG_R2 r2Engine
+  class DB_SQL,DB_R2 dbNode
+  class GH,CFB cicd
+
+  style CLIENTS fill:none,stroke:#38bdf8,stroke-width:1.5px,stroke-dasharray:6 4
+  style CICD fill:none,stroke:#e879f9,stroke-width:1.5px,stroke-dasharray:6 4
+  style EDGE fill:none,stroke:#60a5fa,stroke-width:1.5px,stroke-dasharray:6 4
+  style ENGINES fill:none,stroke:#94a3b8,stroke-width:1.5px,stroke-dasharray:6 4
+  style DO_BOX fill:none,stroke:#34d399,stroke-width:1.5px
+  style R2_BOX fill:none,stroke:#fb923c,stroke-width:1.5px
+```
+
+### 核心请求与同步流程
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant CAL as Apple 日历 / 提醒事项
+  participant PWA as 网页 PWA (Apple Notes)
+  participant JOP as Joplin 多端
+  participant EDGE as Cloudflare Worker (src/index.ts)
+  participant DO as DO SQLite (PineappleVault)
+  participant R2 as R2 (pineapple-webdav)
+
+  rect rgba(56, 189, 248, 0.08)
+    Note over CAL,DO: 1. 多设备 CalDAV 自动同步（Mac 1-5 分钟 / iOS 15 分钟轮询）
+    CAL->>EDGE: PUT /dav/calendars/user/.../event.ics (Basic Auth)
+    EDGE->>DO: 写入 VEVENT / VTODO 并递增 ctag 与 sync-token
+    DO-->>CAL: 201 Created + ETag
+    CAL->>EDGE: PROPFIND / REPORT sync-collection
+    EDGE->>DO: 按 sync-token 查询增量变更
+    DO-->>CAL: 207 Multi-Status（仅返回新增/修改/删除项）
+  end
+
+  rect rgba(167, 139, 250, 0.08)
+    Note over PWA,DO: 2. 网页端 PWA 无原生弹窗登录与 ETag 冲突保护
+    PWA->>EDGE: GET / (读取 HTML / icon.svg / manifest)
+    EDGE-->>PWA: 200 OK（渲染 Apple Notes 界面与登录页）
+    PWA->>EDGE: GET /api/folders (若未登录或凭据失效)
+    EDGE-->>PWA: 401 JSON（不返回 WWW-Authenticate，不弹系统框）
+    PWA->>EDGE: PUT /api/notes/id (携带 expectedEtag)
+    EDGE->>DO: 校验 ETag 后更新笔记并保留历史快照（最多 20 版）
+    DO-->>PWA: 200 OK（若远端已变更则返回 409 冲突提示）
+  end
+
+  rect rgba(251, 146, 60, 0.08)
+    Note over JOP,R2: 3. Joplin 通用 WebDAV 直连 R2（与 SQLite 完全隔离）
+    JOP->>EDGE: GET /webdav/info.json (Basic Auth)
+    EDGE->>R2: env.WEBDAV_BUCKET.get("info.json")
+    R2-->>JOP: 404 Not Found（首次）或 200 OK
+    JOP->>EDGE: MKCOL .resource/ + PUT 二进制附件与 .md 对象
+    EDGE->>R2: 边缘流式直写（支持任意目录与点文件）
+    R2-->>JOP: 201 Created + ETag
+  end
+```
+
+### 端点与存储隔离速查表
+
+| 路径前缀 | 鉴权方式 | 底层存储 | 适用场景与边界 |
+| :--- | :--- | :--- | :--- |
+| `/`、`/icon.svg`、`/manifest.webmanifest` | 公开静态（前端内置登录态） | Worker 输出 + `/api/*` | 仿 Apple Notes PWA 网页端，桌面三栏 / 手机端独立 App |
+| `/api/*`（含 `/api/calendars`） | HTTP Basic（`401` 无质询头） | Durable Objects SQLite | 网页端备忘录、文件夹、历史版本与 CalDAV 集合管理，不弹浏览器原生框 |
+| `POST /api/quick` | Bearer / `X-Quick-Token` | Durable Objects SQLite | iOS 快捷指令速记入口，支持写入任意一级文件夹 |
+| `/dav/*`（`/.well-known/caldav` 301） | HTTP Basic（带质询头） | Durable Objects SQLite | iOS / macOS 原生「日历 (`VEVENT`)」与「提醒事项 (`VTODO`)」多端同步 |
+| `/notes/*` | HTTP Basic（带质询头） | Durable Objects SQLite | 两级纯文本 `.md`/`.txt` 目录挂载，与网页端备忘录互通 |
+| `/webdav/*` | HTTP Basic（带质询头） | Cloudflare R2 (`pineapple-webdav`) | Joplin 等通用 WebDAV 客户端（任意层级、点文件、二进制附件），与 SQLite 隔离 |
+
+---
+
 ## 1. 本地开发与调试
 
 ```bash
