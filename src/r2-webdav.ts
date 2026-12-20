@@ -1,9 +1,12 @@
 import { stripEtag } from "./auth";
+import { MAX_CHUNKED_R2_PUT_BYTES, readBytesWithLimit } from "./http";
 import { xmlEscape, xmlResponse } from "./xml";
 
 const WEBDAV_ALLOW = "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, MKCOL, MOVE, COPY";
 const DIR_CONTENT_TYPE = "application/x-directory";
 const DELETE_BATCH_LIMIT = 1000;
+const RESERVED_BACKUP_PREFIX = "_backups";
+const MAX_DIR_COPY_OBJECTS = 18;
 
 interface DirInfo {
   exists: boolean;
@@ -29,6 +32,7 @@ function parseR2WebDavPath(pathname: string): string | null {
     }
     segments.push(seg);
   }
+  if (segments[0] === RESERVED_BACKUP_PREFIX) return null;
   return segments.join("/");
 }
 
@@ -198,6 +202,7 @@ async function handlePropfind(request: Request, bucket: R2Bucket, key: string): 
 
     const files: R2Object[] = [];
     for (const obj of objects) {
+      if (obj.key === RESERVED_BACKUP_PREFIX || obj.key.startsWith(`${RESERVED_BACKUP_PREFIX}/`)) continue;
       if (obj.key.endsWith("/")) {
         addAncestors(obj.key.slice(0, -1), obj.uploaded, true);
       } else {
@@ -222,12 +227,14 @@ async function handlePropfind(request: Request, bucket: R2Bucket, key: string): 
       include: ["httpMetadata"],
     });
     for (const p of delimitedPrefixes.sort()) {
+      if (p === `${RESERVED_BACKUP_PREFIX}/`) continue;
       const childDir = p.slice(0, -1);
       if (childDir && childDir !== key) {
         responses.push(dirResponseXml(childDir, new Date()));
       }
     }
     for (const obj of objects) {
+      if (obj.key === RESERVED_BACKUP_PREFIX || obj.key.startsWith(`${RESERVED_BACKUP_PREFIX}/`)) continue;
       if (obj.key === prefix || obj.key.endsWith("/")) continue;
       responses.push(fileResponseXml(obj));
     }
@@ -306,12 +313,21 @@ async function handlePut(request: Request, bucket: R2Bucket, key: string): Promi
   }
 
   const contentLength = request.headers.get("Content-Length");
-  const body =
-    !request.body || contentLength === "0"
-      ? new Uint8Array(0)
-      : contentLength !== null
-        ? request.body
-        : await request.arrayBuffer();
+  let body: ReadableStream | Uint8Array;
+  if (!request.body || contentLength === "0") {
+    body = new Uint8Array(0);
+  } else if (contentLength !== null) {
+    if (!/^\d+$/.test(contentLength.trim())) {
+      return new Response("Invalid Content-Length", { status: 400 });
+    }
+    body = request.body;
+  } else {
+    const readRes = await readBytesWithLimit(request, MAX_CHUNKED_R2_PUT_BYTES);
+    if (!readRes.ok) {
+      return new Response("Payload Too Large", { status: 413 });
+    }
+    body = readRes.bytes;
+  }
 
   const contentType = request.headers.get("Content-Type") || "application/octet-stream";
   const putObj = await bucket.put(key, body, { httpMetadata: { contentType } });
@@ -392,22 +408,33 @@ async function handleMoveOrCopy(
   const srcDir = await findDirInfo(bucket, key);
   if (!srcDir.exists) return new Response("Not Found", { status: 404 });
 
+  const depth = (request.headers.get("Depth") ?? "infinity").trim().toLowerCase();
+  const isShallowCopy = !isMove && depth === "0";
+  let objects: R2Object[] = [];
+  if (!isShallowCopy) {
+    ({ objects } = await listAllPrefix(bucket, { prefix: `${key}/` }));
+    if (objects.length > MAX_DIR_COPY_OBJECTS) {
+      return new Response(
+        `Directory has too many items for single-request MOVE/COPY (max ${MAX_DIR_COPY_OBJECTS})`,
+        { status: 413 },
+      );
+    }
+  }
+
   if (dstFile) await bucket.delete(dstKey);
   if (dstDir.exists) {
-    const { objects } = await listAllPrefix(bucket, { prefix: `${dstKey}/` });
+    const { objects: dstObjects } = await listAllPrefix(bucket, { prefix: `${dstKey}/` });
     await deleteKeys(
       bucket,
-      objects.map((o) => o.key),
+      dstObjects.map((o) => o.key),
     );
   }
 
-  const depth = (request.headers.get("Depth") ?? "infinity").trim().toLowerCase();
-  if (!isMove && depth === "0") {
+  if (isShallowCopy) {
     await putDirMarker(bucket, dstKey);
     return new Response(null, { status: dstExisted ? 204 : 201 });
   }
 
-  const { objects } = await listAllPrefix(bucket, { prefix: `${key}/` });
   const oldKeys: string[] = [];
   for (const item of objects) {
     oldKeys.push(item.key);

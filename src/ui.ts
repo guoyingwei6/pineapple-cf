@@ -1411,9 +1411,7 @@ export function renderPwaHtml(): string {
   </div>
 
   <script>
-    const AUTH_KEY = "pineapple_cf_basic";
     const ALL_FOLDER = "__ALL__";
-    let authHeader = localStorage.getItem(AUTH_KEY) || "";
     let folders = [];
     let trashCount = 0;
     let notes = [];
@@ -1438,21 +1436,12 @@ export function renderPwaHtml(): string {
         .replace(/'/g, "&#39;");
     }
 
-    function encodeBasic(user, pass) {
-      const bytes = new TextEncoder().encode(user + ":" + pass);
-      let bin = "";
-      for (const b of bytes) bin += String.fromCharCode(b);
-      return "Basic " + btoa(bin);
-    }
-
     async function apiFetch(path, opts = {}) {
       const headers = new Headers(opts.headers || {});
-      if (authHeader) headers.set("Authorization", authHeader);
+      headers.set("X-Requested-With", "pineapple-ui");
       if (opts.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
-      const res = await fetch(path, { ...opts, headers });
+      const res = await fetch(path, { ...opts, credentials: "same-origin", headers });
       if (res.status === 401) {
-        authHeader = "";
-        localStorage.removeItem(AUTH_KEY);
         showLogin();
         throw new Error("未登录或账号密码错误");
       }
@@ -1475,15 +1464,21 @@ export function renderPwaHtml(): string {
       errEl.textContent = "";
       const user = document.getElementById("auth-user").value.trim();
       const pass = document.getElementById("auth-pass").value;
-      const candidate = encodeBasic(user, pass);
       try {
-        const res = await fetch("/api/folders", { headers: { Authorization: candidate } });
+        const res = await fetch("/api/session", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Requested-With": "pineapple-ui",
+          },
+          body: JSON.stringify({ user, pass }),
+        });
         if (!res.ok) {
           errEl.textContent = "用户名或密码错误";
           return;
         }
-        authHeader = candidate;
-        localStorage.setItem(AUTH_KEY, authHeader);
+        document.getElementById("auth-pass").value = "";
         showApp();
         await refreshAll();
       } catch (err) {
@@ -1491,9 +1486,12 @@ export function renderPwaHtml(): string {
       }
     });
 
-    function logout() {
-      authHeader = "";
-      localStorage.removeItem(AUTH_KEY);
+    async function logout() {
+      await fetch("/api/session", {
+        method: "DELETE",
+        credentials: "same-origin",
+        headers: { "X-Requested-With": "pineapple-ui" },
+      }).catch(() => {});
       activeNote = null;
       notes = [];
       showLogin();
@@ -2017,7 +2015,7 @@ export function renderPwaHtml(): string {
       const blob = await res.blob();
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
-      a.download = "pineapple-notes-export.json";
+      a.download = "pineapple-backup.json";
       a.click();
       URL.revokeObjectURL(a.href);
     }
@@ -2097,10 +2095,7 @@ export function renderPwaHtml(): string {
     });
 
     (async function init() {
-      if (!authHeader) {
-        showLogin();
-        return;
-      }
+      try { localStorage.removeItem("pineapple_cf_basic"); } catch {}
       try {
         await refreshAll();
         showApp();

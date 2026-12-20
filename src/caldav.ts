@@ -1,6 +1,6 @@
 import { stripEtag } from "./auth";
 import { SqliteDb } from "./db";
-import { readJsonObject } from "./notes-api";
+import { MAX_TEXT_BODY_BYTES, readJsonObject, readTextWithLimit, safeDecodeURIComponent } from "./http";
 import {
   extractAllTagTexts,
   extractCompFilter,
@@ -67,17 +67,79 @@ interface CalChangeRow {
 }
 
 function normalizeSlug(raw: string): string | null {
-  const s = decodeURIComponent(raw).trim();
+  const decoded = safeDecodeURIComponent(raw);
+  if (decoded === null) return null;
+  const s = decoded.trim();
   return s && /^[a-zA-Z0-9._@-]+$/.test(s) && s !== "." && s !== ".." ? s : null;
 }
 
-function normalizeIcalDate(raw: string | undefined): string | null {
+const FLOATING_TZ_PAD_MS = 14 * 3600_000;
+
+function formatUtcCompact(ms: number): string {
+  return new Date(ms).toISOString().replace(/[-:]/g, "").slice(0, 15) + "Z";
+}
+
+function normalizeIcalDate(raw: string | undefined, tzid?: string): string | null {
   if (!raw) return null;
   const digits = raw.replace(/[^0-9TZ]/gi, "").toUpperCase();
   if (!digits) return null;
-  // Convert YYYYMMDD -> YYYYMMDDT000000Z for consistent lexical time-range comparisons.
   if (digits.length === 8) return `${digits}T000000Z`;
-  return digits.endsWith("Z") ? digits : `${digits}Z`;
+  if (digits.endsWith("Z")) return digits;
+
+  const m = digits.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})$/);
+  if (!m) return digits;
+
+  if (tzid) {
+    try {
+      const y = Number(m[1]);
+      const mo = Number(m[2]);
+      const d = Number(m[3]);
+      const h = Number(m[4]);
+      const mi = Number(m[5]);
+      const s = Number(m[6]);
+      const guess = Date.UTC(y, mo - 1, d, h, mi, s);
+      const fmt = new Intl.DateTimeFormat("en-US", {
+        timeZone: tzid,
+        hourCycle: "h23",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      });
+      const parts = fmt.formatToParts(new Date(guess));
+      const getPart = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0);
+      const tzAsUtc = Date.UTC(
+        getPart("year"),
+        getPart("month") - 1,
+        getPart("day"),
+        getPart("hour") % 24,
+        getPart("minute"),
+        getPart("second"),
+      );
+      return formatUtcCompact(guess - (tzAsUtc - guess));
+    } catch {
+      // Non-IANA or unsupported TZID: keep floating rather than forcing UTC.
+    }
+  }
+  return digits;
+}
+
+function parseIcalCompactMs(raw: string | null): { ms: number; floating: boolean } | null {
+  if (!raw) return null;
+  const m = raw.match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z)?)?$/i);
+  if (!m) return null;
+  const hasTime = m[4] !== undefined;
+  const ms = Date.UTC(
+    Number(m[1]),
+    Number(m[2]) - 1,
+    Number(m[3]),
+    hasTime ? Number(m[4]) : 0,
+    hasTime ? Number(m[5]) : 0,
+    hasTime ? Number(m[6]) : 0,
+  );
+  return { ms, floating: hasTime && !m[7] };
 }
 
 function parseIcalMeta(ical: string, fallbackHref: string): {
@@ -97,27 +159,43 @@ function parseIcalMeta(ical: string, fallbackHref: string): {
   let due: string | null = null;
   let hasVEvent = false;
   let hasVTodo = false;
+  const stack: string[] = [];
 
   for (const line of lines) {
     const colon = line.indexOf(":");
     if (colon === -1) continue;
-    const keyPart = line.slice(0, colon).toUpperCase();
-    const keyName = keyPart.split(";")[0];
+    const rawKeyPart = line.slice(0, colon);
+    const keyName = rawKeyPart.split(";")[0].toUpperCase();
     const value = line.slice(colon + 1).trim();
 
     if (keyName === "BEGIN") {
-      if (value.toUpperCase() === "VEVENT") hasVEvent = true;
-      if (value.toUpperCase() === "VTODO") hasVTodo = true;
-    } else if (keyName === "UID" && !uid) {
+      const comp = value.toUpperCase();
+      stack.push(comp);
+      if (comp === "VEVENT") hasVEvent = true;
+      if (comp === "VTODO") hasVTodo = true;
+      continue;
+    }
+    if (keyName === "END") {
+      stack.pop();
+      continue;
+    }
+
+    const cur = stack[stack.length - 1];
+    if (cur !== "VEVENT" && cur !== "VTODO") continue;
+
+    const tzMatch = rawKeyPart.match(/;TZID=([^;:]+)/i);
+    const tzid = tzMatch ? tzMatch[1].replace(/^"|"$/g, "").trim() : undefined;
+
+    if (keyName === "UID" && !uid) {
       uid = value;
     } else if (keyName === "SUMMARY" && !summary) {
       summary = value;
     } else if (keyName === "DTSTART" && !dtstart) {
-      dtstart = normalizeIcalDate(value);
+      dtstart = normalizeIcalDate(value, tzid);
     } else if (keyName === "DTEND" && !dtend) {
-      dtend = normalizeIcalDate(value);
+      dtend = normalizeIcalDate(value, tzid);
     } else if (keyName === "DUE" && !due) {
-      due = normalizeIcalDate(value);
+      due = normalizeIcalDate(value, tzid);
     }
   }
 
@@ -133,14 +211,16 @@ function parseIcalMeta(ical: string, fallbackHref: string): {
 function matchesTimeRange(item: CalItemRow, range: { start?: string; end?: string } | null): boolean {
   if (!range) return true;
   if (/\bRRULE:/i.test(item.ical_data)) return true;
-  const itemStart = item.dtstart ?? item.dtend;
-  const itemEnd = item.dtend ?? item.dtstart;
+  const itemStart = parseIcalCompactMs(item.dtstart ?? item.dtend);
+  const itemEnd = parseIcalCompactMs(item.dtend ?? item.dtstart);
   if (!itemStart || !itemEnd) return true;
 
-  const rStart = normalizeIcalDate(range.start);
-  const rEnd = normalizeIcalDate(range.end);
-  if (rStart && itemEnd < rStart) return false;
-  if (rEnd && itemStart > rEnd) return false;
+  const rStart = parseIcalCompactMs(normalizeIcalDate(range.start));
+  const rEnd = parseIcalCompactMs(normalizeIcalDate(range.end));
+  const itemStartMs = itemStart.floating ? itemStart.ms - FLOATING_TZ_PAD_MS : itemStart.ms;
+  const itemEndMs = itemEnd.floating ? itemEnd.ms + FLOATING_TZ_PAD_MS : itemEnd.ms;
+  if (rStart && itemEndMs < rStart.ms) return false;
+  if (rEnd && itemStartMs > rEnd.ms) return false;
   return true;
 }
 
@@ -199,22 +279,25 @@ async function getMaxSeq(db: SqliteDb, slug: string): Promise<number> {
   return row?.max_seq ?? 0;
 }
 
-function extractPropNames(xml: string): string[] {
-  const m = xml.match(/<(?:[a-zA-Z0-9_-]+:)?prop(?:\s[^>]*)?>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?prop>/i);
-  if (!m) {
-    if (hasXmlTag(xml, "allprop")) return ["allprop"];
-    if (hasXmlTag(xml, "propname")) return ["propname"];
-    return [];
-  }
-  const props: string[] = [];
-  for (const tag of m[1].matchAll(/<(?:[a-zA-Z0-9_-]+:)?([a-zA-Z][a-zA-Z0-9_-]*)(?=[\s/>])/g)) {
-    const name = tag[1];
-    if (!props.includes(name)) {
-      props.push(name);
-      if (props.length >= 20) break;
+async function fetchCalItemsByHrefs(
+  db: SqliteDb,
+  slug: string,
+  hrefNames: string[],
+): Promise<Map<string, CalItemRow>> {
+  const unique = [...new Set(hrefNames.filter(Boolean))];
+  const map = new Map<string, CalItemRow>();
+  for (let i = 0; i < unique.length; i += 400) {
+    const chunk = unique.slice(i, i + 400);
+    const placeholders = chunk.map(() => "?").join(",");
+    const { results } = await db
+      .prepare(`SELECT * FROM cal_items WHERE collection_slug = ? AND href_name IN (${placeholders})`)
+      .bind(slug, ...chunk)
+      .all<CalItemRow>();
+    for (const row of results) {
+      map.set(row.href_name, row);
     }
   }
-  return props;
+  return map;
 }
 
 /** Handles Apple Calendar (VEVENT) and Reminders (VTODO) CalDAV protocol routes. */
@@ -225,7 +308,6 @@ export async function handleCalDAV(request: Request, db: SqliteDb, authUser: str
   const now = Math.floor(Date.now() / 1000);
 
   if (method === "OPTIONS") {
-    console.log(JSON.stringify({ caldav: "OPTIONS", path }));
     return new Response(null, {
       status: 200,
       headers: {
@@ -237,8 +319,6 @@ export async function handleCalDAV(request: Request, db: SqliteDb, authUser: str
 
   // Root / /dav discovery
   if ((path === "/" || path === "/dav" || path === "/dav/") && method === "PROPFIND") {
-    const reqBody = await request.text();
-    console.log(JSON.stringify({ caldav: "PROPFIND", path, depth, props: extractPropNames(reqBody) }));
     const body = `${MULTISTATUS_OPEN}
   <D:response>
     <D:href>${xmlEscape(path === "/" ? "/" : "/dav/")}</D:href>
@@ -256,8 +336,6 @@ export async function handleCalDAV(request: Request, db: SqliteDb, authUser: str
 
   // Principal discovery
   if (/^\/dav\/principals\/(?:user\/?)?$/.test(path) && method === "PROPFIND") {
-    const reqBody = await request.text();
-    console.log(JSON.stringify({ caldav: "PROPFIND", path, depth, props: extractPropNames(reqBody) }));
     const user = authUser || "user";
     const mailAddr = `${user}@${url.hostname}`;
     const body = `${MULTISTATUS_OPEN}
@@ -298,8 +376,6 @@ export async function handleCalDAV(request: Request, db: SqliteDb, authUser: str
 
   // Calendar home-set
   if (/^\/dav\/calendars\/(?:user\/?)?$/.test(path) && method === "PROPFIND") {
-    const reqBody = await request.text();
-    console.log(JSON.stringify({ caldav: "PROPFIND", path, depth, props: extractPropNames(reqBody) }));
     const responses: string[] = [
       `  <D:response>
     <D:href>/dav/calendars/user/</D:href>
@@ -342,7 +418,9 @@ ${OWNER_PRIVILEGES_REPORTS_XML}
         .first<{ id: string }>();
       if (existing) return new Response("Already exists", { status: 405 });
 
-      const body = await request.text();
+      const bodyRes = await readTextWithLimit(request, MAX_TEXT_BODY_BYTES);
+      if (!bodyRes.ok) return new Response("Payload Too Large", { status: 413 });
+      const body = bodyRes.text;
       const displayName = extractTagText(body, "displayname") || slug;
       const color = extractTagText(body, "calendar-color") || "#007AFF";
       const description = extractTagText(body, "calendar-description") || "";
@@ -366,7 +444,9 @@ ${OWNER_PRIVILEGES_REPORTS_XML}
     if (!col) return new Response("Collection not found", { status: 404 });
 
     if (method === "PROPPATCH") {
-      const body = await request.text();
+      const bodyRes = await readTextWithLimit(request, MAX_TEXT_BODY_BYTES);
+      if (!bodyRes.ok) return new Response("Payload Too Large", { status: 413 });
+      const body = bodyRes.text;
       const displayName = extractTagText(body, "displayname") ?? col.display_name;
       const color = extractTagText(body, "calendar-color") ?? col.color;
       const description = extractTagText(body, "calendar-description") ?? col.description;
@@ -387,6 +467,9 @@ ${OWNER_PRIVILEGES_REPORTS_XML}
     }
 
     if (method === "DELETE") {
+      if (slug === "calendar" || slug === "reminders") {
+        return new Response("Cannot delete default collection", { status: 403 });
+      }
       await db.batch([
         db.prepare("DELETE FROM cal_items WHERE collection_slug = ?").bind(slug),
         db.prepare("DELETE FROM cal_changes WHERE collection_slug = ?").bind(slug),
@@ -396,8 +479,9 @@ ${OWNER_PRIVILEGES_REPORTS_XML}
     }
 
     if (method === "PROPFIND") {
-      const body = await request.text();
-      console.log(JSON.stringify({ caldav: "PROPFIND", path, depth, props: extractPropNames(body) }));
+      const bodyRes = await readTextWithLimit(request, MAX_TEXT_BODY_BYTES);
+      if (!bodyRes.ok) return new Response("Payload Too Large", { status: 413 });
+      const body = bodyRes.text;
       const includeData = hasXmlTag(body, "calendar-data") || hasXmlTag(body, "allprop");
       const maxSeq = await getMaxSeq(db, slug);
       const responses = [renderCollectionXml(col, maxSeq)];
@@ -414,23 +498,29 @@ ${OWNER_PRIVILEGES_REPORTS_XML}
     }
 
     if (method === "REPORT") {
-      const body = await request.text();
+      const bodyRes = await readTextWithLimit(request, MAX_TEXT_BODY_BYTES);
+      if (!bodyRes.ok) return new Response("Payload Too Large", { status: 413 });
+      const body = bodyRes.text;
       const includeData = hasXmlTag(body, "calendar-data") || hasXmlTag(body, "allprop") || !hasXmlTag(body, "prop");
 
       if (hasXmlTag(body, "calendar-multiget")) {
         const prefix = `/dav/calendars/user/${slug}/`;
         const hrefs = extractAllTagTexts(body, "href");
-        const { results } = await db
-          .prepare("SELECT * FROM cal_items WHERE collection_slug = ?")
-          .bind(slug)
-          .all<CalItemRow>();
-        const byHref = new Map(results.map((r) => [r.href_name, r]));
+        const targets = hrefs.map((rawHref) => {
+          const decoded = safeDecodeURIComponent(rawHref);
+          if (decoded === null) return { rawHref, name: null as string | null };
+          const name = decoded.startsWith(prefix) ? decoded.slice(prefix.length) : decoded.split("/").pop() ?? "";
+          return { rawHref, name };
+        });
+        const byHref = await fetchCalItemsByHrefs(
+          db,
+          slug,
+          targets.map((t) => t.name ?? ""),
+        );
 
         const responses: string[] = [];
-        for (const rawHref of hrefs) {
-          const decoded = decodeURIComponent(rawHref);
-          const name = decoded.startsWith(prefix) ? decoded.slice(prefix.length) : decoded.split("/").pop() ?? "";
-          const item = byHref.get(name);
+        for (const { rawHref, name } of targets) {
+          const item = name ? byHref.get(name) : undefined;
           if (item) {
             responses.push(renderItemXml(item, includeData));
           } else {
@@ -467,11 +557,8 @@ ${OWNER_PRIVILEGES_REPORTS_XML}
             latestState.set(ch.href_name, ch.deleted);
           }
           if (latestState.size > 0) {
-            const { results: items } = await db
-              .prepare("SELECT * FROM cal_items WHERE collection_slug = ?")
-              .bind(slug)
-              .all<CalItemRow>();
-            const itemMap = new Map(items.map((it) => [it.href_name, it]));
+            const liveNames = [...latestState.entries()].filter(([, deleted]) => !deleted).map(([name]) => name);
+            const itemMap = await fetchCalItemsByHrefs(db, slug, liveNames);
             for (const [hrefName, deleted] of latestState) {
               const item = itemMap.get(hrefName);
               if (deleted || !item) {
@@ -556,7 +643,9 @@ ${OWNER_PRIVILEGES_REPORTS_XML}
         }
       }
 
-      const icalData = await request.text();
+      const bodyRes = await readTextWithLimit(request, MAX_TEXT_BODY_BYTES);
+      if (!bodyRes.ok) return new Response("Payload Too Large", { status: 413 });
+      const icalData = bodyRes.text;
       if (!/BEGIN:VCALENDAR/i.test(icalData)) {
         return new Response("Invalid iCalendar payload", { status: 400 });
       }
@@ -629,8 +718,9 @@ export async function handleCalendarsApi(request: Request, db: SqliteDb, url: UR
     }
 
     if (method === "POST") {
-      const body = await readJsonObject(request);
-      if (!body) return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+      const parsed = await readJsonObject(request, MAX_TEXT_BODY_BYTES);
+      if (!parsed.ok) return Response.json({ error: parsed.error }, { status: parsed.status });
+      const body = parsed.data;
 
       const displayName = typeof body.displayName === "string" ? body.displayName.trim() : "";
       if (!displayName) return Response.json({ error: "displayName is required" }, { status: 400 });

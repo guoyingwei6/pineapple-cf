@@ -1,5 +1,6 @@
 import { stripEtag } from "./auth";
 import { SqliteDb, SqlStatement } from "./db";
+import { MAX_TEXT_BODY_BYTES, readTextWithLimit, safeDecodeURIComponent } from "./http";
 import {
   deriveNoteTitle,
   ensureFolder,
@@ -23,12 +24,17 @@ function parseWebDavPath(pathname: string): { folder?: string; filename?: string
   if (!rest) return {};
   const parts = rest.split("/").filter(Boolean);
   if (parts.length === 1) {
-    const folder = normalizeFolderName(decodeURIComponent(parts[0]));
+    const rawFolder = safeDecodeURIComponent(parts[0]);
+    if (rawFolder === null) return null;
+    const folder = normalizeFolderName(rawFolder);
     return folder ? { folder } : null;
   }
   if (parts.length === 2) {
-    const folder = normalizeFolderName(decodeURIComponent(parts[0]));
-    const filename = normalizeFilename(decodeURIComponent(parts[1]));
+    const rawFolder = safeDecodeURIComponent(parts[0]);
+    const rawFile = safeDecodeURIComponent(parts[1]);
+    if (rawFolder === null || rawFile === null) return null;
+    const folder = normalizeFolderName(rawFolder);
+    const filename = normalizeFilename(rawFile);
     return folder ? { folder, filename } : null;
   }
   return null;
@@ -78,7 +84,7 @@ export async function handleWebDAV(request: Request, db: SqliteDb, url: URL): Pr
     return new Response(null, {
       status: 200,
       headers: {
-        DAV: "1, 2",
+        DAV: "1",
         Allow: WEBDAV_ALLOW,
         "MS-Author-Via": "DAV",
       },
@@ -112,7 +118,7 @@ export async function handleWebDAV(request: Request, db: SqliteDb, url: URL): Pr
         }
       }
       return xmlResponse(`<D:multistatus xmlns:D="DAV:">\n${responses.join("\n")}\n</D:multistatus>`, 207, {
-        DAV: "1, 2",
+        DAV: "1",
       });
     }
     return new Response("Method Not Allowed", { status: 405, headers: { Allow: "OPTIONS, PROPFIND" } });
@@ -162,7 +168,7 @@ export async function handleWebDAV(request: Request, db: SqliteDb, url: URL): Pr
         }
       }
       return xmlResponse(`<D:multistatus xmlns:D="DAV:">\n${responses.join("\n")}\n</D:multistatus>`, 207, {
-        DAV: "1, 2",
+        DAV: "1",
       });
     }
 
@@ -179,7 +185,7 @@ export async function handleWebDAV(request: Request, db: SqliteDb, url: URL): Pr
   if (method === "PROPFIND") {
     if (!existing) return new Response("Not Found", { status: 404 });
     return xmlResponse(`<D:multistatus xmlns:D="DAV:">\n${fileResponseXml(existing)}\n</D:multistatus>`, 207, {
-      DAV: "1, 2",
+      DAV: "1",
     });
   }
 
@@ -208,7 +214,11 @@ export async function handleWebDAV(request: Request, db: SqliteDb, url: URL): Pr
       }
     }
 
-    const content = await request.text();
+    const bodyRes = await readTextWithLimit(request, MAX_TEXT_BODY_BYTES);
+    if (!bodyRes.ok) {
+      return new Response("Payload Too Large", { status: 413 });
+    }
+    const content = bodyRes.text;
     const title = deriveNoteTitle(content, filename);
     const newEtag = crypto.randomUUID();
     await ensureFolder(db, folder, now);

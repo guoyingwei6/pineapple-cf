@@ -1,5 +1,6 @@
 import { stripEtag } from "./auth";
 import { SqliteDb } from "./db";
+import { MAX_TEXT_BODY_BYTES, readJsonObject, readTextWithLimit, safeDecodeURIComponent } from "./http";
 
 export interface NoteRow {
   id: string;
@@ -123,6 +124,28 @@ async function moveFolderNotesToInbox(db: SqliteDb, folder: string, now: number)
     .run();
 }
 
+export async function exportVaultJson(db: SqliteDb): Promise<string> {
+  const [foldersRes, notesRes, revisionsRes, calCollectionsRes, calItemsRes] = await Promise.all([
+    db.prepare("SELECT * FROM note_folders ORDER BY name").all(),
+    db.prepare("SELECT * FROM notes ORDER BY updated_at DESC").all<NoteRow>(),
+    db.prepare("SELECT * FROM note_revisions ORDER BY saved_at DESC").all<RevisionRow>(),
+    db.prepare("SELECT * FROM cal_collections ORDER BY created_at ASC").all(),
+    db.prepare("SELECT * FROM cal_items ORDER BY collection_slug ASC, updated_at DESC").all(),
+  ]);
+  return JSON.stringify(
+    {
+      exportedAt: new Date().toISOString(),
+      folders: foldersRes.results,
+      notes: notesRes.results,
+      revisions: revisionsRes.results,
+      calCollections: calCollectionsRes.results,
+      calItems: calItemsRes.results,
+    },
+    null,
+    2,
+  );
+}
+
 export async function handleQuickNote(request: Request, db: SqliteDb): Promise<Response> {
   if (request.method !== "POST") {
     return Response.json({ error: "Method not allowed" }, { status: 405 });
@@ -135,12 +158,9 @@ export async function handleQuickNote(request: Request, db: SqliteDb): Promise<R
 
   const contentType = (request.headers.get("Content-Type") ?? "").toLowerCase();
   if (contentType.includes("application/json")) {
-    let body: { title?: unknown; content?: unknown; folder?: unknown; pinned?: unknown };
-    try {
-      body = await request.json();
-    } catch {
-      return Response.json({ error: "Invalid JSON body" }, { status: 400 });
-    }
+    const parsed = await readJsonObject(request, MAX_TEXT_BODY_BYTES);
+    if (!parsed.ok) return Response.json({ error: parsed.error }, { status: parsed.status });
+    const body = parsed.data;
     content = typeof body.content === "string" ? body.content : "";
     title = typeof body.title === "string" ? body.title.trim() : "";
     if (typeof body.folder === "string") {
@@ -150,7 +170,9 @@ export async function handleQuickNote(request: Request, db: SqliteDb): Promise<R
     }
     pinned = body.pinned ? 1 : 0;
   } else {
-    content = await request.text();
+    const bodyRes = await readTextWithLimit(request, MAX_TEXT_BODY_BYTES);
+    if (!bodyRes.ok) return Response.json({ error: "Payload too large" }, { status: 413 });
+    content = bodyRes.text;
   }
 
   if (!content.trim() && !title) {
@@ -178,17 +200,6 @@ export async function handleQuickNote(request: Request, db: SqliteDb): Promise<R
   return Response.json({ ok: true, note }, { status: 201 });
 }
 
-export async function readJsonObject(request: Request): Promise<Record<string, unknown> | null> {
-  try {
-    const parsed = await request.json();
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
-  }
-}
-
 export async function handleNotesApi(request: Request, db: SqliteDb, url: URL): Promise<Response> {
   const path = url.pathname;
   const method = request.method.toUpperCase();
@@ -207,8 +218,9 @@ export async function handleNotesApi(request: Request, db: SqliteDb, url: URL): 
       return Response.json({ folders: results });
     }
     if (method === "POST") {
-      const body = await readJsonObject(request);
-      if (!body) return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+      const parsed = await readJsonObject(request, MAX_TEXT_BODY_BYTES);
+      if (!parsed.ok) return Response.json({ error: parsed.error }, { status: parsed.status });
+      const body = parsed.data;
       const name = typeof body.name === "string" ? normalizeFolderName(body.name) : null;
       if (!name) return Response.json({ error: "Invalid folder name" }, { status: 400 });
       await ensureFolder(db, name, now);
@@ -219,7 +231,11 @@ export async function handleNotesApi(request: Request, db: SqliteDb, url: URL): 
 
   const folderMatch = path.match(/^\/api\/folders\/([^/]+)$/);
   if (folderMatch && method === "DELETE") {
-    const name = normalizeFolderName(decodeURIComponent(folderMatch[1]));
+    const rawName = safeDecodeURIComponent(folderMatch[1]);
+    if (rawName === null) {
+      return Response.json({ error: "Invalid URL encoding" }, { status: 400 });
+    }
+    const name = normalizeFolderName(rawName);
     if (!name || name === "Inbox") {
       return Response.json({ error: "Cannot delete Inbox or invalid folder" }, { status: 400 });
     }
@@ -229,14 +245,12 @@ export async function handleNotesApi(request: Request, db: SqliteDb, url: URL): 
   }
 
   if (path === "/api/export" && method === "GET") {
-    const { results: folders } = await db.prepare("SELECT * FROM note_folders ORDER BY name").all();
-    const { results: notes } = await db.prepare("SELECT * FROM notes ORDER BY updated_at DESC").all<NoteRow>();
-    const payload = JSON.stringify({ exportedAt: new Date().toISOString(), folders, notes }, null, 2);
+    const payload = await exportVaultJson(db);
     return new Response(payload, {
       status: 200,
       headers: {
         "Content-Type": "application/json; charset=utf-8",
-        "Content-Disposition": 'attachment; filename="pineapple-notes-export.json"',
+        "Content-Disposition": 'attachment; filename="pineapple-backup.json"',
       },
     });
   }
@@ -258,14 +272,15 @@ export async function handleNotesApi(request: Request, db: SqliteDb, url: URL): 
         const like = `%${q}%`;
         binds.push(like, like);
       }
-      const sql = `SELECT * FROM notes WHERE ${conditions.join(" AND ")} ORDER BY pinned DESC, updated_at DESC`;
+      const sql = `SELECT id, folder, filename, title, substr(content, 1, 160) AS content, pinned, etag, deleted_at, created_at, updated_at FROM notes WHERE ${conditions.join(" AND ")} ORDER BY pinned DESC, updated_at DESC`;
       const { results } = await db.prepare(sql).bind(...binds).all<NoteRow>();
       return Response.json({ notes: results });
     }
 
     if (method === "POST") {
-      const body = await readJsonObject(request);
-      if (!body) return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+      const parsed = await readJsonObject(request, MAX_TEXT_BODY_BYTES);
+      if (!parsed.ok) return Response.json({ error: parsed.error }, { status: parsed.status });
+      const body = parsed.data;
       const folder = typeof body.folder === "string" ? normalizeFolderName(body.folder) ?? "Inbox" : "Inbox";
       await ensureFolder(db, folder, now);
       const content = typeof body.content === "string" ? body.content : "";
@@ -295,7 +310,8 @@ export async function handleNotesApi(request: Request, db: SqliteDb, url: URL): 
 
   const restoreMatch = path.match(/^\/api\/notes\/([^/]+)\/restore$/);
   if (restoreMatch && method === "POST") {
-    const id = decodeURIComponent(restoreMatch[1]);
+    const id = safeDecodeURIComponent(restoreMatch[1]);
+    if (id === null) return Response.json({ error: "Invalid URL encoding" }, { status: 400 });
     const note = await db.prepare("SELECT * FROM notes WHERE id = ?").bind(id).first<NoteRow>();
     if (!note) return Response.json({ error: "Not found" }, { status: 404 });
     await ensureFolder(db, note.folder, now);
@@ -311,8 +327,11 @@ export async function handleNotesApi(request: Request, db: SqliteDb, url: URL): 
 
   const revRestoreMatch = path.match(/^\/api\/notes\/([^/]+)\/restore-revision\/([^/]+)$/);
   if (revRestoreMatch && method === "POST") {
-    const noteId = decodeURIComponent(revRestoreMatch[1]);
-    const revId = decodeURIComponent(revRestoreMatch[2]);
+    const noteId = safeDecodeURIComponent(revRestoreMatch[1]);
+    const revId = safeDecodeURIComponent(revRestoreMatch[2]);
+    if (noteId === null || revId === null) {
+      return Response.json({ error: "Invalid URL encoding" }, { status: 400 });
+    }
     const note = await db.prepare("SELECT * FROM notes WHERE id = ? AND deleted_at IS NULL").bind(noteId).first<NoteRow>();
     const rev = await db
       .prepare("SELECT * FROM note_revisions WHERE id = ? AND note_id = ?")
@@ -332,7 +351,8 @@ export async function handleNotesApi(request: Request, db: SqliteDb, url: URL): 
 
   const revMatch = path.match(/^\/api\/revisions\/([^/]+)$/);
   if (revMatch && method === "GET") {
-    const revId = decodeURIComponent(revMatch[1]);
+    const revId = safeDecodeURIComponent(revMatch[1]);
+    if (revId === null) return Response.json({ error: "Invalid URL encoding" }, { status: 400 });
     const revision = await db.prepare("SELECT * FROM note_revisions WHERE id = ?").bind(revId).first<RevisionRow>();
     if (!revision) return Response.json({ error: "Not found" }, { status: 404 });
     return Response.json({ revision });
@@ -340,7 +360,8 @@ export async function handleNotesApi(request: Request, db: SqliteDb, url: URL): 
 
   const noteMatch = path.match(/^\/api\/notes\/([^/]+)$/);
   if (noteMatch) {
-    const id = decodeURIComponent(noteMatch[1]);
+    const id = safeDecodeURIComponent(noteMatch[1]);
+    if (id === null) return Response.json({ error: "Invalid URL encoding" }, { status: 400 });
 
     if (method === "GET") {
       const note = await db.prepare("SELECT * FROM notes WHERE id = ?").bind(id).first<NoteRow>();
@@ -359,8 +380,9 @@ export async function handleNotesApi(request: Request, db: SqliteDb, url: URL): 
         .first<NoteRow>();
       if (!current) return Response.json({ error: "Not found" }, { status: 404 });
 
-      const body = await readJsonObject(request);
-      if (!body) return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+      const parsed = await readJsonObject(request, MAX_TEXT_BODY_BYTES);
+      if (!parsed.ok) return Response.json({ error: parsed.error }, { status: parsed.status });
+      const body = parsed.data;
 
       const expected = typeof body.expectedEtag === "string" ? stripEtag(body.expectedEtag) : "";
       if (expected && !body.force && expected !== current.etag) {
