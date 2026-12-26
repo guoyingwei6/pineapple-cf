@@ -177,13 +177,13 @@ npm run dev
 
 ### 2.1 检查自定义域名配置
 
-已在 [wrangler.jsonc](./wrangler.jsonc) 配置自定义域名路由：
+在 [wrangler.jsonc](./wrangler.jsonc) 中将 `routes.pattern` 改为你自己的自定义子域名（如 `sync.example.com` 或 `dav.example.com`）：
 
 ```jsonc
-"routes": [{ "pattern": "pineapple.guoyingwei.top", "custom_domain": true }]
+"routes": [{ "pattern": "sync.example.com", "custom_domain": true }]
 ```
 
-如需更换成其他子域名（如 `sync.guoyingwei.top` 或 `dav.guoyingwei.top`），修改上述 `pattern` 后重新部署即可。
+修改 `routes.pattern` 后重新部署即可生效。
 
 ### 2.2 创建 R2 桶、设置线上 Secrets 并部署
 
@@ -196,6 +196,8 @@ npm run deploy
 ```
 
 > 建议 `AUTH_USER` 使用纯字母或数字（避免包含 `@` 等特殊字符），以规避部分 iOS 版本 CalDAV 账户登录流程的 URL 编码兼容问题。
+
+> **推荐：GitHub `main` → Cloudflare Workers Builds 自动部署**：在 Cloudflare Dashboard 绑定该仓库后，推送至 `main` 分支会自动执行 `npm run typecheck` 和 `npx wrangler deploy`，无需在本地手动运行 `wrangler deploy`（R2 桶与 Secrets 仍需提前配置一次）。
 
 ### 2.3 Cloudflare 域名防火墙提示
 
@@ -256,3 +258,9 @@ curl -X POST https://sync.example.com/api/quick \
   -H "Content-Type: application/json" \
   -d '{"title":"灵感速记","content":"- [ ] 整理文献","folder":"Inbox","pinned":false}'
 ```
+
+---
+
+## 许可证
+
+本项目采用 [MIT License](./LICENSE) 许可。
